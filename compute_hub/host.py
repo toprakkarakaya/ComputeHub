@@ -6,6 +6,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import ssl
 import sys
@@ -173,8 +174,9 @@ class Contact:
 
 class Link:
     """One endpoint, as this host knows it."""
-    def __init__(self, hub, name, address, fingerprint, takes=True):
+    def __init__(self, hub, name, address, fingerprint, takes=True, caps=None):
         self.hub, self.name, self.address, self.fingerprint, self.takes = hub, name, address, fingerprint, takes
+        self.caps = caps or {}  # set on the page: cpus, memory, vram
         self.url = f"https://{address}"
         self.password = self.contact = self.old_token = self.old_contact = None
         self.state, self.why = "off", None  # off, locked, changed, online
@@ -278,17 +280,25 @@ class Link:
         if c is not self.contact:
             return
         c.last, c.their_clock = clock(), s["clock"]
-        self.status, self.limits, self.free, self.empty = s, s["limits"], s["free"], s["empty"]
-        self.state, self.why = "online", None
+        self.status, self.state, self.why = s, "online", None
         for key, job in c.jobs.items():
             if key in s["jobs"]:
                 job.usage = s["jobs"][key]["memory"]
-            else:
-                rules.take(self.free, job)  # on its way there
+        self.apply()
         for key in s["jobs"]:
             if key not in c.jobs:
                 self.hub.spawn(self.hub.quietly(c.ask("DELETE", f"/jobs/{key}")))
         self.hub.wake.set()
+
+    def apply(self):
+        """What the queue may use here: the last status, minus the jobs on their way there, within the caps."""
+        s, jobs = self.status, self.contact.jobs.values()
+        free = dict(s["free"])
+        for key, job in self.contact.jobs.items():
+            if key not in s["jobs"]:
+                rules.take(free, job)  # on its way there
+        used = (sum(j.cpus for j in jobs), sum(j.memory for j in jobs))
+        self.limits, self.free, self.empty = rules.capped(s["limits"], free, s["empty"], self.caps, used)
 
     async def lose(self, state="off", why=None):
         """From here on nothing is sent in this session any more, so that it ends at the endpoint too."""
@@ -324,8 +334,9 @@ class Link:
         self.wake.set()
 
     def view(self):
-        return {"name": self.name, "address": self.address, "fingerprint": self.fingerprint, "takes": self.takes, "state": self.state, "why": self.why,
-                "status": self.status and {k: self.status[k] for k in ("values", "limits", "free", "images", "rpc", "all_jobs")}}
+        return {"name": self.name, "address": self.address, "fingerprint": self.fingerprint, "takes": self.takes, "caps": self.caps,
+                "state": self.state, "why": self.why, "status": self.status and {k: self.status[k] for k in ("values", "images", "rpc", "all_jobs")} | {
+                    "limits": self.limits, "free": self.free, "ceiling": self.status["limits"]}}
 
 
 class Job:
@@ -354,7 +365,7 @@ class Job:
     def view(self):
         return {"id": self.id, "name": self.name, "state": self.state, "on": self.link, "code": self.code, "why": self.why, "attempt": self.attempt,
                 "seconds": self.seconds if self.state == "done" else self.started and clock() - self.started, "memory": self.usage,
-                "limit": self.memory, "cpus": self.cpus, "gpu": self.gpu, "files": self.files}
+                "limit": self.memory, "cpus": self.cpus, "gpu": self.gpu, "files": self.files, "command": shlex.join(self.command)}
 
 
 class Run:
@@ -423,7 +434,8 @@ class Hub:
 
     def save(self):
         new = self.book.with_suffix(".new")
-        new.write_text(json.dumps([{"name": l.name, "address": l.address, "fingerprint": l.fingerprint, "takes": l.takes} for l in self.links], indent=1))
+        new.write_text(json.dumps([{"name": l.name, "address": l.address, "fingerprint": l.fingerprint, "takes": l.takes, "caps": l.caps}
+                                  for l in self.links], indent=1))
         new.replace(self.book)
 
     def link(self, name):
@@ -619,9 +631,12 @@ class Hub:
             except OSError:
                 pass
             if (i >= KEEP_JOBS or size > KEEP_OUTPUT) and (job.read or job.run.over):
-                self.finished.remove(job)
-                for n in range(1, job.attempt + 1):
-                    job.output(n).unlink(missing_ok=True)
+                self.drop(job)
+
+    def drop(self, job):
+        self.finished.remove(job)
+        for n in range(1, job.attempt + 1):
+            job.output(n).unlink(missing_ok=True)
 
     async def end_job(self, job, code, why):
         if job.state == "done":
@@ -767,6 +782,25 @@ class Hub:
         self.wake.set()
         return web.json_response({})
 
+    async def caps(self, request):
+        link, body = self.link(request.match_info["name"]), await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("caps")
+
+        def value(k, parse):
+            return None if body.get(k) in (None, "") else parse(body[k])
+        caps = {"cpus": value("cpus", float), "memory": value("memory", rules.parse_size), "vram": value("vram", rules.parse_size)}
+        if caps["cpus"] is not None and not 0 < caps["cpus"] <= 1024:
+            raise Problem("threads: more than 0, like 4 or 0.5")
+        if caps["memory"] is not None and caps["memory"] < 16 << 20:
+            raise Problem("memory: at least 16 MB, like 4g")
+        link.caps = caps
+        self.save()
+        if link.status and link.contact:
+            link.apply()
+        self.wake.set()
+        return web.json_response({})
+
     async def rpc(self, request):
         link, body = self.link(request.match_info["name"]), await request.json()
         if not link.contact:
@@ -854,6 +888,20 @@ class Hub:
             raise Problem(f"there is no job {wanted}")
         return max(named.values(), key=lambda j: (j.state != "done", int(j.run.id[1:])))
 
+    async def forget(self, request):
+        """Takes finished jobs off the list, with their output. Those of a run that still goes stay: hub batch may still want them."""
+        ids = (await request.json())["ids"]
+        if not isinstance(ids, list):
+            raise ValueError("ids")
+        wanted, gone, kept = set(map(str, ids)), 0, 0
+        for job in [j for j in self.finished if j.id in wanted]:
+            if job.run.over:
+                self.drop(job)
+                gone += 1
+            else:
+                kept += 1
+        return web.json_response({"forgotten": gone, "kept": kept})
+
     async def stop_job(self, request):
         job = self.job(request)
         await self.end_job(job, 130, "stopped")
@@ -922,6 +970,7 @@ def main():
             web.post("/api/page-code", hub.page_code), web.post("/api/page-key", hub.page_key), web.get("/api/state", hub.state),
             web.post("/api/look", hub.look), web.post("/api/endpoints", hub.add), web.delete("/api/endpoints/{name}", hub.remove),
             web.post("/api/endpoints/{name}/login", hub.login), web.post("/api/endpoints/{name}/takes", hub.takes),
+            web.post("/api/endpoints/{name}/caps", hub.caps), web.post("/api/jobs/forget", hub.forget),
             web.post("/api/endpoints/{name}/rpc", hub.rpc), web.post("/api/lock", hub.lock_all),
             web.put("/api/snapshots", hub.add_snapshot), web.post("/api/runs", hub.add_run), web.put("/api/runs/{run}/image", hub.add_image),
             web.get("/api/jobs/{job}/output", hub.output), web.get("/api/jobs/{job}/files/{n}", hub.file), web.post("/api/jobs/{job}/stop", hub.stop_job)])

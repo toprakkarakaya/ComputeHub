@@ -89,6 +89,37 @@ class One(TwoEndpoints):
 class Two(TwoEndpoints):
     PORT = 18520
 
+    def test_caps_from_the_page(self):
+        self.assertEqual(self.lab.api("POST", "/api/endpoints/a/caps", {"cpus": 1, "memory": "100m", "vram": None})[0], 200)
+        try:
+            s = self.lab.link("a")["status"]
+            self.assertEqual((s["limits"]["cpus"], s["ceiling"]["cpus"], s["limits"]["memory"], s["free"]["cpus"]), (1, 4, 100 << 20, 1))
+            r = self.run_("--on", "a", "--cpus", "2", "--", "true")
+            self.assertEqual((r.returncode, "a: has 1 threads for jobs" in r.stderr), (125, True), r.stderr)
+            self.assertEqual(self.run_("--on", "a", "--", "true").returncode, 0)
+            saved = json.loads(next((self.lab.folder / "state").glob("*/endpoints.json")).read_text())
+            self.assertEqual(next(e for e in saved if e["name"] == "a")["caps"], {"cpus": 1, "memory": 100 << 20, "vram": None})
+            self.assertEqual(self.lab.api("POST", "/api/endpoints/a/caps", {"cpus": 0})[0], 409)
+            self.assertEqual(self.lab.api("POST", "/api/endpoints/a/caps", {"memory": "lots"})[0], 400)
+        finally:
+            self.assertEqual(self.lab.api("POST", "/api/endpoints/a/caps", {})[0], 200)
+        self.assertEqual(self.lab.link("a")["status"]["limits"]["cpus"], 4)
+
+    def test_finished_jobs_can_be_removed(self):
+        self.assertEqual(self.run_("--name", "gone", "--", "echo", "x").returncode, 0)
+        p = self.lab.project(jobs="quick echo y\nslow sleep 30\n")
+        batch = self.lab.popen("batch", "jobs", cwd=p)
+        try:
+            finished = lambda name: next((j for j in self.lab.api("GET", "/api/state")[1]["finished"] if j["name"] == name), None)
+            gone, quick = finished("gone"), self.lab.wait(lambda: finished("quick"))
+            self.assertEqual(gone["command"], "echo x")
+            output = next((self.lab.folder / "state").glob(f"*/temporary/outputs/{gone['id']}.1"))
+            self.assertEqual(self.lab.api("POST", "/api/jobs/forget", {"ids": [gone["id"], quick["id"], "nope"]}), (200, {"forgotten": 1, "kept": 1}))
+            self.assertEqual((finished("gone"), output.exists(), finished("quick")["id"]), (None, False, quick["id"]))
+        finally:
+            self.lab.hub("stop", "slow")
+            batch.communicate()
+
     def test_runs_that_start_together(self):
         def begin(_):
             name = secrets.token_hex(16)

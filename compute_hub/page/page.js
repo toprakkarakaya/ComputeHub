@@ -31,6 +31,7 @@ let sticky = false;
 
 // --- figures: what is unknown is "unavailable", never 0
 const known = (x) => x !== null && x !== undefined;
+const short = (x) => x >= GB ? +(x / GB).toFixed(2) + "g" : Math.round(x / 2 ** 20) + "m";
 const size = (x) => !known(x) ? "unavailable" : x < GB && x > 0 ? Math.round(x / 2 ** 20) + " MB" : (x / GB).toFixed(1) + " GB";
 const heat = (x) => known(x) ? Math.round(x) + " °C" : "– °C";
 const part = (used, total) => !known(used) || !known(total) ? "unavailable" : total < GB ? `${Math.round(used / 2 ** 20)} of ${size(total)}` : `${(used / GB).toFixed(1)} of ${size(total)}`;
@@ -73,7 +74,28 @@ function card(name) {
   meters.append(...cpu.nodes, ...ram.nodes);
   const cardMeters = new Map();
   const row = (label) => { const d = el("dd"); facts.append(el("dt", {textContent: label}), d); return d; };
-  const facts = el("dl", {className: "facts"}), jobs = row("Jobs"), free = row("Free for jobs"), images = row("Images"), rpc = row("Llama RPC");
+  const facts = el("dl", {className: "facts"}), jobs = row("Jobs"), free = row("Free for jobs"), limits = row("Limits"), images = row("Images"), rpc = row("Llama RPC");
+  // caps for the hub on this computer; never above what it allows itself (./endpoint.sh there)
+  const caps = el("form", {className: "caps"}), fields = {};
+  for (const [k, label] of [["cpus", "Threads"], ["memory", "Memory"], ["vram", "VRAM"]]) {
+    const input = el("input", {name: k, placeholder: "all", autocomplete: "off", spellcheck: false, size: 5}), hint = el("span", {className: "soft"});
+    input.setAttribute("aria-label", `${label} for jobs on ${name}, empty for all it allows`);
+    fields[k] = {input, hint, box: el("label", {}, label, input, hint)};
+    caps.append(fields[k].box);
+  }
+  const save = el("button", {textContent: "Save"});
+  let edited = false;
+  caps.append(save);
+  caps.oninput = () => { edited = true; };
+  caps.onsubmit = (e) => {
+    e.preventDefault();
+    act(save, async () => {
+      await api("POST", path + "/caps", Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.input.value.trim() || null])));
+      edited = false;
+    });
+  };
+  limits.append(caps);
+  limits.title = "The most the hub gives jobs here. Lowering it ends no running job. VRAM only keeps jobs that ask for more away; 0 = no GPU jobs.";
   const rpcText = el("span"), rpcButton = el("button");
   rpc.append(rpcText, rpcButton);
   rpcButton.onclick = () => act(rpcButton, async () => {
@@ -136,6 +158,13 @@ function card(name) {
       set(jobs, own.length ? `${own.length} · ${+sum("cpus").toFixed(2)} of ${s.limits.cpus} threads, ${part(sum("limit"), s.limits.memory)}` : `none · at most ${s.limits.cpus} threads and ${size(s.limits.memory)}`);
       const gpu = !s.limits.cards ? "" : s.free.gpu_why ? `, no graphics card (${s.free.gpu_why})` : `, ${s.free.cards} graphics card${s.free.cards === 1 ? "" : "s"} with ${size(s.free.vram)}`;
       set(free, `${s.free.cpus} threads, ${size(s.free.memory)}${gpu}`);
+      if (!edited && !caps.contains(document.activeElement)) {
+        for (const [k, f] of Object.entries(fields)) f.input.value = !known(l.caps[k]) ? "" : k === "cpus" ? String(l.caps[k]) : short(l.caps[k]);
+      }
+      set(fields.cpus.hint, `of ${s.ceiling.cpus}`);
+      set(fields.memory.hint, `of ${size(s.ceiling.memory)}`);
+      set(fields.vram.hint, `of ${size(s.ceiling.vram)}`);
+      fields.vram.box.hidden = !s.ceiling.cards && !known(l.caps.vram);
       set(images, s.images.length > 6 ? `${s.images.length}, see Details` : s.images.join(", ") || "none");
       if (s.images.length > 6) details.push(["Images", s.images.join(", ")]);
       const r = s.rpc, running = r && (r.state === "active" || r.state === "activating");
@@ -166,10 +195,11 @@ function row(id) {
   const cells = Array.from({length: 6}, () => el("td")), why = el("div", {className: "soft"}), word = el("span");
   cells[3].className = cells[4].className = "n";
   cells[2].append(word, why);
-  const show = el("button", {textContent: "Output"}), stop = el("button", {textContent: "Stop"});
+  const show = el("button", {textContent: "Output"}), stop = el("button", {textContent: "Stop"}), drop = el("button", {textContent: "Remove"});
   show.onclick = () => openOutput(id);
   stop.onclick = () => act(stop, () => api("POST", `/api/jobs/${id}/stop`));
-  cells[5].append(show, stop);
+  drop.onclick = () => act(drop, () => forget([id]));
+  cells[5].append(show, stop, drop);
   return {box: el("tr", {}, ...cells), update(j) {
     const done = j.state === "done";
     set(cells[0], j.name);
@@ -184,6 +214,8 @@ function row(id) {
     show.setAttribute("aria-label", `Output of ${j.name}`);
     stop.hidden = done;
     stop.setAttribute("aria-label", `Stop ${j.name}`);
+    drop.hidden = !done;
+    drop.setAttribute("aria-label", `Remove ${j.name} and its output`);
   }};
 }
 
@@ -200,14 +232,64 @@ function arrange(parent, boxes, items, id, make) {
   for (const [k, b] of boxes) if (!seen.has(k)) { b.box.remove(); boxes.delete(k); }
 }
 
+/** Finished jobs off the list, with their output. Those whose hub run or batch still goes stay. */
+async function forget(ids) {
+  const r = await api("POST", "/api/jobs/forget", {ids});
+  if (r.kept) { sticky = true; notice(`${r.kept} finished job${r.kept === 1 ? "" : "s"} kept: the hub run or batch that started ${r.kept === 1 ? "it" : "them"} still goes.`); }
+}
+
+// --- search, filter and sort of the jobs, all here in the page
+const filter = {text: "", state: "", on: ""}, order = {key: null, down: false};
+const kind = (j) => j.state === "done" ? (j.code === 0 ? "ok" : "failed") : j.state === "lost" ? "running" : j.state;
+const RANK = {running: 0, waiting: 1, failed: 2, ok: 3};
+const KEYS = {name: (j) => j.name.toLowerCase(), on: (j) => j.on || "", state: (j) => RANK[kind(j)], seconds: (j) => j.seconds || 0,
+  memory: (j) => j.state === "running" ? j.memory : -1};
+function shownJobs(jobs) {
+  const text = filter.text.toLowerCase();
+  const out = jobs.filter((j) => (!filter.state || kind(j) === filter.state) && (!filter.on || j.on === filter.on) &&
+    (!text || [j.name, j.id, j.command].some((x) => x && x.toLowerCase().includes(text))));
+  if (!order.key) return out;
+  const k = KEYS[order.key], sign = order.down ? -1 : 1;
+  return out.sort((a, b) => sign * (k(a) < k(b) ? -1 : k(a) > k(b) ? 1 : 0)); // stable: ties keep the hub's order
+}
+$("job-search").oninput = (e) => { filter.text = e.target.value.trim(); draw(); };
+$("job-state").onchange = (e) => { filter.state = e.target.value; draw(); };
+$("job-on").onchange = (e) => { filter.on = e.target.value; draw(); };
+for (const th of document.querySelectorAll("th[data-sort]")) {
+  const b = el("button", {className: "sort", textContent: th.textContent});
+  th.replaceChildren(b);
+  b.onclick = () => {
+    order.down = order.key === th.dataset.sort && !order.down;
+    order.key = th.dataset.sort;
+    for (const other of document.querySelectorAll("th[data-sort]")) other.removeAttribute("aria-sort");
+    th.setAttribute("aria-sort", order.down ? "descending" : "ascending");
+    draw();
+  };
+}
+$("job-clear").onclick = () => {
+  const ids = shownJobs(state.finished).map((j) => j.id);
+  if (ids.length && confirm(`Remove ${ids.length} finished job${ids.length === 1 ? "" : "s"} and ${ids.length === 1 ? "its" : "their"} output from the list?`)) act($("job-clear"), () => forget(ids));
+};
+
 function draw() {
   arrange($("computers"), cards, state.links, (l) => l.name, card);
   $("none").hidden = state.links.length > 0;
   const jobs = [...state.running, ...state.waiting, ...state.finished], failed = state.finished.filter((j) => j.code !== 0).length;
-  arrange($("jobs"), rows, jobs, (j) => j.id, row);
+  const visible = shownJobs(jobs), filtered = filter.text || filter.state || filter.on;
+  arrange($("jobs"), rows, visible, (j) => j.id, row);
   set($("counts"), `${state.running.length} running · ${state.waiting_count} waiting · ${state.finished.length - failed} done · ${failed} failed`);
+  const computers = [...new Set([...state.links.map((l) => l.name), ...jobs.map((j) => j.on).filter(Boolean), filter.on].filter(Boolean))].sort();
+  const on = $("job-on");
+  if ([...on.options].slice(1).map((o) => o.value).join("\n") !== computers.join("\n")) {
+    on.replaceChildren(on.options[0], ...computers.map((c) => el("option", {value: c, textContent: c})));
+    on.value = filter.on;
+  }
+  const finished = shownJobs(state.finished).length;
+  set($("job-clear"), filtered && finished && finished !== state.finished.length ? `Clear ${finished} shown finished` : "Clear finished");
+  $("job-clear").disabled = !finished;
   $("idle").hidden = jobs.length > 0;
-  document.querySelector(".scroll").hidden = !jobs.length;
+  $("job-tools").hidden = document.querySelector(".scroll").hidden = !jobs.length;
+  $("no-match").hidden = !jobs.length || visible.length > 0;
   const j = jobs.find((j) => j.id === shown?.id);
   $("output-stop").hidden = !j || j.state === "done";
 }

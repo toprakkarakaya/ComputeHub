@@ -40,6 +40,22 @@ def room(threads, busy, limit_cpus, available, limit_memory, keep, jobs):
     return {"cpus": max(0, cpus), "memory": max(0, memory)}
 
 
+def capped(limits, free, empty, caps, used=(0, 0)):
+    """Limits, free and empty room as the queue sees them, with the caps set on the page: cpus, memory, vram, None = the computer's own.
+    used = (cpus, memory) of the hub's jobs there. A cap never raises what the computer itself allows."""
+    limits, free, empty = dict(limits), dict(free), dict(empty)
+    for k, u in zip(("cpus", "memory"), used):
+        if caps.get(k) is not None:
+            limits[k] = min(limits[k], caps[k])
+            free[k] = max(0, min(free[k], caps[k] - u))
+            empty[k] = min(empty[k], caps[k])
+    if caps.get("vram") is not None:  # Docker cannot hold a job to it: it only keeps larger asks away
+        for d in (limits, free, empty):
+            d["vram"] = min(d["vram"], caps["vram"])
+            d["cards"] = d["cards"] if caps["vram"] else 0
+    return limits, free, empty
+
+
 def why_not(free, job):
     """Why this job cannot start with so much free, or None."""
     if free["disk"] is None or free["disk"] < MIN_DISK:

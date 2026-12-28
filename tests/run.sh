@@ -8,5 +8,5 @@ group() {
  python=(python3); [[ $1 != test_failures* ]] || python=(docker run --rm --network none -v "$PWD:/src:ro" -w /src --entrypoint python compute-hub)
  if out=$("${python[@]}" -W ignore::ResourceWarning -m unittest "tests.$1" 2>&1); then echo "ok   $1: $(grep '^Ran' <<< "$out")"; else echo "BAD  $1"; echo "$out"; exit 1; fi
 }; export -f group
-[ $# -gt 0 ] || set -- test_jobs.One test_jobs.Two test_loss.One test_loss.Two test_security test_rules test_failures
+[ $# -gt 0 ] || set -- test_jobs.One test_jobs.Two test_loss.One test_loss.Two test_security test_rules test_failures test_scripts
 printf '%s\n' "$@" | xargs -P "${J:-3}" -I{} bash -c 'group {}'

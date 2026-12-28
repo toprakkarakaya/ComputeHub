@@ -19,6 +19,16 @@ See [docs/design.md](docs/design.md) for the architecture, scheduling rules, and
 
 ## Quick start
 
+### Install with one command
+
+On each computer, with your user (it asks for `sudo` where needed):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/toprakkarakaya/ComputeHub/main/install.sh)
+```
+
+It asks whether this computer is the host, an endpoint, or both, installs git and Docker if they are missing (apt, pacman or dnf), makes Docker start with the computer, downloads this repository to `~/ComputeHub`, and starts what you chose. Options skip the question and go to the endpoint, for example `--endpoint --cpus 8 --memory 4g`. From a copy you already have, run `./install.sh` in it. The steps below do the same by hand.
+
 ### Set up the host
 
 Clone the repository and make `hub` available on your `PATH`:
@@ -86,7 +96,23 @@ After that, you enter each endpoint password once per session. A session ends wi
 | `./endpoint.sh stop` | stop it; `./endpoint.sh` starts it again |
 | `./endpoint.sh remove` | stop it and delete its settings, password, and certificate |
 
-To update, pull the latest code (or replace the folder) and run `sudo ./endpoint.sh` again.
+### Update
+
+```bash
+./update.sh
+```
+
+In the repository folder on each computer. It gets the latest version from GitHub and restarts whatever runs on that computer, endpoint and host, but first waits until no job runs or waits there (`./update.sh --now` does not wait). It changes nothing if the copy has changes or commits of its own, or is already up to date. A restarted host forgets the passwords, so enter them again on the page.
+
+### Limits on the page
+
+Each computer on the page has **Limits**: how many threads, how much memory and, with an NVIDIA card, how much VRAM the hub may give jobs there. Empty means all that the computer allows; the hint shows that (`of 14`). The page can only lower what `endpoint.sh` allows on that computer, never raise it. Limits are kept when the host restarts, and lowering one ends no running job.
+
+Docker cannot hold a job to an amount of VRAM: the VRAM limit only keeps jobs away that ask for more with `--vram`. `0` means no GPU jobs there.
+
+### The job list
+
+Search by name, command or ID, filter by state or computer, and click a column title to sort (again to reverse). **Clear finished** removes the finished jobs that are shown, with their output; **Remove** does that for one. Jobs of a `hub run` or `hub batch` that is still going stay until it ends, so it still gets their output. The list lives in the host's memory and is empty after a restart; `hub-out/` in your projects is never touched.
 
 ## Run jobs
 

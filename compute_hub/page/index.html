@@ -16,10 +16,19 @@
   <p id="none" hidden>No computers yet. Start <code>./endpoint.sh</code> on one, then press “Add computer”.</p>
   <section aria-labelledby="jobs-title">
     <h2 id="jobs-title">Jobs <small id="counts"></small></h2>
+    <div class="tools" id="job-tools">
+      <input type="search" id="job-search" placeholder="Search name, command or ID" aria-label="Search jobs" autocomplete="off" spellcheck="false">
+      <select id="job-state" aria-label="Show jobs in this state">
+        <option value="">All states<option value="running">Running<option value="waiting">Waiting<option value="ok">Done<option value="failed">Failed
+      </select>
+      <select id="job-on" aria-label="Show jobs on this computer"><option value="">All computers</select>
+      <button type="button" id="job-clear">Clear finished</button>
+    </div>
     <div class="scroll"><table>
-      <thead><tr><th>Name<th>Computer<th>State<th class="n">Time<th class="n">Memory<th><span class="hidden">Actions</span></thead>
+      <thead><tr><th data-sort="name">Name<th data-sort="on">Computer<th data-sort="state">State<th class="n" data-sort="seconds">Time<th class="n" data-sort="memory">Memory<th><span class="hidden">Actions</span></thead>
       <tbody id="jobs"></tbody>
     </table></div>
+    <p id="no-match" class="soft" hidden>No job matches.</p>
     <p id="idle" hidden>No jobs yet. Start one in any folder: <code>hub run --image node:22 -- npm test</code></p>
   </section>
 </main>

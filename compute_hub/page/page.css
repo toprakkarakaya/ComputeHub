@@ -71,3 +71,13 @@ dialog p { margin: .5rem 0; }
 #output-dialog[open] { display: flex; flex-direction: column; gap: .8rem; }
 .bar h2 { margin-right: auto; overflow-wrap: anywhere; }
 #output { flex: 1; margin: 0; overflow: auto; padding: .8rem; background: var(--back); border-radius: 6px; font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.caps { display: flex; flex-wrap: wrap; gap: .3rem .7rem; align-items: center; }
+.caps label { display: flex; gap: .3rem; align-items: center; }
+.caps input:not([type=checkbox]) { width: 4.5rem; padding: .05rem .4rem; }
+.caps button { margin-left: 0; }
+.tools { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
+.tools input { flex: 1; min-width: 12rem; width: auto; }
+select { font: inherit; padding: .3rem .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); }
+th button.sort { border: 0; background: none; padding: 0; font: inherit; color: inherit; }
+th[aria-sort=ascending] button.sort::after { content: " ▲"; }
+th[aria-sort=descending] button.sort::after { content: " ▼"; }

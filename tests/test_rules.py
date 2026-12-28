@@ -140,6 +140,22 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.room(20, 0.9, 8, 10 * GB, 4 * GB, 3 * GB, []), {"cpus": 2.0, "memory": 4 * GB})
         self.assertEqual(rules.room(20, None, 8, None, 4 * GB, 3 * GB, []), {"cpus": 8, "memory": 0})  # unknown memory: no job
 
+    def test_caps_from_the_page(self):
+        limits = {"cpus": 14, "memory": 12 * GB, "cards": 1, "vram": 8 * GB}
+        free = {"cpus": 10, "memory": 9 * GB, "disk": 50 * GB, "cards": 1, "vram": 6 * GB, "gpu_why": None}
+        empty = dict(free, cpus=14, memory=12 * GB, vram=8 * GB)
+        self.assertEqual(rules.capped(limits, free, empty, {}), (limits, free, empty))
+        l, f, e = rules.capped(limits, free, empty, {"cpus": 6, "memory": 4 * GB, "vram": 3 * GB}, used=(4, 3 * GB))
+        self.assertEqual((l["cpus"], l["memory"], l["vram"], l["cards"]), (6, 4 * GB, 3 * GB, 1))
+        self.assertEqual((f["cpus"], f["memory"], f["vram"], f["disk"]), (2, GB, 3 * GB, 50 * GB))
+        self.assertEqual((e["cpus"], e["memory"]), (6, 4 * GB))
+        self.assertEqual(limits["cpus"], 14)  # the computer's own values stay
+        l, f, _ = rules.capped(limits, free, empty, {"cpus": 99, "memory": GB}, used=(0, 2 * GB))  # above its own, or lowered under running jobs
+        self.assertEqual((l["cpus"], f["cpus"], f["memory"]), (14, 10, 0))
+        l, f, e = rules.capped(limits, free, empty, {"vram": 0})
+        self.assertEqual((l["cards"], f["cards"], e["cards"]), (0, 0, 0))
+        self.assertIn("no graphics card", rules.never(run(), job(gpu=True), [link("a", cards=1, limits=l)]))
+
     def test_sizes(self):
         self.assertEqual([rules.parse_size(x) for x in ("4g", "512M", "1.5GB", 1000, "2 GiB")], [4 * GB, GB // 2, GB * 3 // 2, 1000, 2 * GB])
         self.assertEqual([rules.parse_time(x) for x in ("30m", "20", "1.5h", 90)], [1800, 20, 5400, 90])
