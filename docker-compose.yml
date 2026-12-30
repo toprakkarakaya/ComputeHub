@@ -1,0 +1,139 @@
+# Compute Hub with Docker Compose.
+#
+# Default (host on this computer):
+#   docker compose up -d
+#   docker compose logs -f host
+#   docker compose down
+#
+# To run the endpoint in compose too, initialize its settings once:
+#   docker compose --profile setup run --rm endpoint-setup \
+#     --own-name "$(hostname)" --uid "$(id -u)"
+# Then start the endpoint:
+#   docker compose --profile endpoint up -d
+#
+# State and the host key are bind-mounted at the same paths that ./hub uses,
+# so ./hub and the wrapper scripts work with the compose-managed host.
+# Set HUB_UID / HUB_GID if your user is not 1000:1000.
+# For a non-default HUB_PORT, also set HUB_STATE_DIR, HUB_KEYS_DIR and
+# HUB_HOST_CONTAINER (e.g. .../compute-hub-9000 and compute-hub-9000-host).
+
+name: compute-hub
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: compute-hub
+
+services:
+  host-prepare:
+    <<: *app
+    container_name: compute-hub-host-prepare
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "chown ${HUB_UID:-1000}:${HUB_GID:-1000} /state /run/hub && chmod 700 /state /run/hub"
+    volumes:
+      - type: bind
+        source: "${HUB_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/compute-hub}"
+        target: /state
+      - type: bind
+        source: "${HUB_KEYS_DIR:-${XDG_RUNTIME_DIR:-/run/user/${HUB_UID:-1000}}/compute-hub}"
+        target: /run/hub
+
+  host:
+    <<: *app
+    container_name: "${HUB_HOST_CONTAINER:-compute-hub-host}"
+    command: ["host"]
+    network_mode: host
+    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    stop_grace_period: 30s
+    environment:
+      HUB_PORT: "${HUB_PORT:-8470}"
+      HUB_LEASE: "${HUB_LEASE:-20}"
+      HUB_MOST_FILES: "${HUB_MOST_FILES:-10737418240}"
+    volumes:
+      - type: bind
+        source: "${HUB_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/compute-hub}"
+        target: /state
+      - type: bind
+        source: "${HUB_KEYS_DIR:-${XDG_RUNTIME_DIR:-/run/user/${HUB_UID:-1000}}/compute-hub}"
+        target: /run/hub
+    depends_on:
+      host-prepare:
+        condition: service_completed_successfully
+
+  endpoint-setup:
+    <<: *app
+    container_name: compute-hub-endpoint-setup
+    profiles: ["setup"]
+    network_mode: none
+    stdin_open: true
+    tty: true
+    entrypoint: ["python", "-m", "compute_hub", "setup"]
+    command:
+      - "--own-name"
+      - "${HUB_ENDPOINT_NAME:-compute-hub}"
+      - "--uid"
+      - "${HUB_UID:-1000}"
+    volumes:
+      - type: volume
+        source: endpoint-data
+        target: /data
+
+  endpoint:
+    <<: *app
+    container_name: "${HUB_ENDPOINT_CONTAINER:-compute-hub-endpoint}"
+    profiles: ["endpoint"]
+    command: ["endpoint"]
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=unconfined
+    environment:
+      HUB_LEASE: "${HUB_LEASE:-20}"
+      HUB_SHORT_MEMORY: "${HUB_SHORT_MEMORY:-1073741824}"
+    volumes:
+      - type: volume
+        source: endpoint-data
+        target: /data
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+      - type: bind
+        source: /run/user
+        target: /run/user
+        read_only: true
+        bind:
+          propagation: rslave
+      # NVIDIA host, for reading GPU values (add MKNOD to cap_add and
+      # device_cgroup_rules "c 195:* rw" as well):
+      # - /usr/bin/nvidia-smi:/usr/bin/nvidia-smi:ro
+      # - /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1:ro
+
+volumes:
+  endpoint-data:
+    name: compute-hub-endpoint
